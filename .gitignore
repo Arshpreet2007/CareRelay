@@ -1,0 +1,26 @@
+# Dependencies and build output
+node_modules/
+functions/node_modules/
+functions/lib/
+.firebase/
+work/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+
+# Local configuration and emulator exports
+.env
+.env.*
+!.env.example
+*.local
+emulator-data/
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
+
+# Generated deliverables
+outputs/*.zip
+!outputs/.gitkeep

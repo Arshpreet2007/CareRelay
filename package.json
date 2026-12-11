@@ -1,0 +1,22 @@
+{
+  "name": "carerelay-backend",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Backend-only CareRelay prototype for local Firebase Emulator Suite development.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "npm --prefix functions run build",
+    "test": "npm --prefix functions test",
+    "test:integration": "firebase emulators:exec --config firebase.test.json --project demo-carerelay-tests --only=auth,firestore \"npm --prefix functions run test:integration\"",
+    "emulators": "npm run build && firebase emulators:start --project care-relay-demo",
+    "recovery:watch": "npm run build && cross-env GCLOUD_PROJECT=care-relay-demo FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 node functions/lib/scripts/local-recovery.js",
+    "seed": "cross-env GCLOUD_PROJECT=care-relay-demo FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 npm --prefix functions run seed",
+    "clean": "npm --prefix functions run clean"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "firebase-tools": "^13.35.1"
+  }
+}
