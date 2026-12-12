@@ -1,6 +1,6 @@
-# CareRelay backend prototype
+# CareRelay prototype
 
-Backend-only prototype for **CareRelay: Move the case. Not the student.** It demonstrates a focused, local-first Firebase implementation of student-support coordination. There is deliberately no frontend, AI, email, external integration, or production credential in this repository.
+Local-first prototype for **CareRelay: Move the case. Not the student.** It includes a role-aware web interface and Firebase-backed student-support coordination. It uses no AI, email, external integrations, production credentials, or billing services.
 
 The system protects three things:
 
@@ -10,10 +10,12 @@ The system protects three things:
 
 ## Stack
 
+- HTML, CSS and JavaScript static web interface (no build tooling)
 - TypeScript / Node.js 20
 - Firebase Authentication (emulator)
 - Cloud Firestore (emulator)
 - Firebase Cloud Functions v2, HTTP REST API plus scheduled-recovery export
+- Firebase Hosting Emulator for the local web interface
 - Node built-in test runner, Firebase rules integration tests
 
 ## Repository layout
@@ -31,6 +33,11 @@ functions/src/
   index.ts              Authenticated REST API and scheduled export
   scripts/              Safe seed and local recovery watcher
   tests/                Unit and emulator integration tests
+frontend/
+  index.html            Local web app entry
+  styles.css            Responsive accessible interface
+  src/                  Role-aware screens and Auth/API client
+  config.js             Emulator-only connection settings
 docs/
   API.md               Request/response contract and PowerShell examples
   ARCHITECTURE.md      Data model, lifecycle, and security decisions
@@ -70,13 +77,16 @@ In a second terminal, seed the **running** emulators:
 npm run seed
 ```
 
-For automatic local recovery, open a third terminal in the same folder and run:
+For a fresh test session with no sample cases, set `CARERELAY_SEED_ACCOUNTS_ONLY=1` before running the seed:
 
 ```powershell
-npm run recovery:watch
+$env:CARERELAY_SEED_ACCOUNTS_ONLY = "1"
+try { npm run seed } finally { Remove-Item Env:CARERELAY_SEED_ACCOUNTS_ONLY }
 ```
 
-Keep it open while demonstrating. It runs an emulator-only check immediately and then every 15 seconds. The seeded demo clock is frozen at its sample time; a supervisor can change it through the demo-clock API to demonstrate an overdue deadline. Rejected requests can be recovered without advancing time. `POST /v1/recovery/run` remains available for an immediate manual check.
+This creates the six synthetic sign-in accounts, recovery policy, and demo clock.
+
+The emulator command also starts automatic recovery checks. They run locally every 15 seconds while the emulator command is running. The seeded demo clock is frozen at its sample time; a supervisor can change it through the demo-clock API to demonstrate an overdue deadline. Rejected requests can be recovered without advancing time. `POST /v1/recovery/run` remains available for an immediate manual check.
 
 The seed command refuses to run unless both Auth and Firestore point to loopback emulators and the project is `care-relay-demo`. It also refuses to overwrite existing fixed demo records or demo users. To intentionally reset those specific records and demo role claims, run the following in the second PowerShell terminal while the emulators are running:
 
@@ -93,16 +103,27 @@ Open the Emulator UI at <http://127.0.0.1:4000>. The HTTP API is at:
 http://127.0.0.1:5001/care-relay-demo/us-central1/api
 ```
 
-See [DEMO.md](docs/DEMO.md) for a complete walkthrough and [API.md](docs/API.md) for the full request contract. The seed command creates only synthetic local accounts, all with password `DemoPass123!`; never use these credentials outside local emulation.
+See [DEMO.md](docs/DEMO.md) for a complete backend walkthrough and [API.md](docs/API.md) for the full request contract. The seed command creates only synthetic local accounts, all with password `DemoPass123!`; never use these credentials outside local emulation.
+
+Open the frontend at <http://127.0.0.1:5000> after starting the emulators and seeding demo data. The sign-in screen routes each account to the appropriate workspace. The frontend uses Firebase Auth and the CareRelay API running in the local Emulator Suite; this setup does not deploy to Firebase Hosting or require a cloud project.
+
+### Frontend troubleshooting
+
+- Keep the `npm run emulators` terminal open and wait for **CareRelay emulators ready** before running `npm run seed` in a second terminal.
+- Open the app at `http://127.0.0.1:5000`. Sign-in uses Auth on port `9099`, and the API uses port `5001`. Firestore prefers port `8088`. If that port is busy, CareRelay prints the free port it selected, and seed and recovery automatically use it.
+- If a view cannot reach the API, the frontend now shows an error after 20 seconds with a retry button. Check that the emulator process is still running and that another process has not taken one of these ports.
+- Coordinator and supervisor case lists can render while student names load. If names are unavailable, the case list remains usable and displays a short synthetic student identifier; case-creation forms will show a clear directory error if they cannot load their required choices.
 
 ## Test commands
 
 | Command | What it checks |
 |---|---|
 | `npm run build` | Strict TypeScript compilation |
-| `npm run test` | Unit tests for recovery, authentication and seed safety |
+| `npm run test` | Backend unit tests plus frontend API timeout smoke tests |
+| `npm run test:frontend` | Frontend API timeout behavior without requiring running emulators |
 | `npm run test:integration` | Starts isolated Auth and Firestore emulators on ports 19099 and 19087, then tests transactions, recovery, authenticated API access, authorization, closure, discovery, notifications, policy and rules |
-| `npm run recovery:watch` | Emulator-only automatic recovery checks every 15 seconds while the process is running |
+| `http://127.0.0.1:5000` | Local CareRelay frontend served by Firebase Hosting Emulator |
+| `npm run recovery:watch` | Run an additional watcher for the active CareRelay emulator session during troubleshooting |
 | `npm run clean` | Removes only generated `functions/lib` output |
 
 The integration command uses `firebase.test.json`, starts temporary emulators on ports separate from the regular demo (including their hub, logging, and Firestore websocket ports), runs tests, and stops them. The service tests clear their isolated test collections; they do not connect to your demo emulator or cloud project. Keep the regular demo running on its default ports if you want to use it while tests run.

@@ -1,14 +1,14 @@
-# CareRelay backend architecture
+# CareRelay architecture
 
 ## Scope boundary
 
-CareRelay is a single Firebase backend, not a microservice system. It orchestrates named departmental commitments around one student case. It intentionally does not diagnose students, use AI, send email, integrate a university system, or expose a frontend.
+CareRelay is a browser client backed by one Firebase service, not a microservice system. It orchestrates named departmental commitments around one student case. It intentionally does not diagnose students, use AI, send email, or integrate a university system. The frontend is a static local demo and is served by Firebase Hosting Emulator.
 
 ## Components
 
 ```text
-Future UI / API client
-        │ Firebase ID token
+Browser app (Hosting Emulator)
+        │ Firebase Auth ID token
         ▼
 Cloud Function HTTP API ── role + ownership + department checks
         │
@@ -18,6 +18,8 @@ Cloud Function HTTP API ── role + ownership + department checks
 ```
 
 `firestore.rules` prevents clients from bypassing the API by directly modifying operational records. `CareRelayService` remains the authority for workflow transitions, because Admin SDK calls bypass Firestore rules.
+
+The frontend calls the REST API and does not read or write Firestore directly. It currently uses local emulator endpoints and synthetic accounts; a production identity provider and hosting configuration are outside this prototype.
 
 ## Primary documents
 
@@ -79,7 +81,7 @@ The engine examines each non-terminal commitment against a single authoritative 
 | Rejected | Offer an unused same-department backup immediately |
 | No unused backup or `recoveryAttempts >= maxRecoveryAttempts` | `requires_human_decision` |
 
-Backups are checked in the recovery transaction, sorted by immutable UID, and earlier proposed owners are tracked in `attemptedOwnerIds`; recovery does not bounce between the same officers. Active officers marked unavailable are skipped. A new response window and a delivery deadline after that window prevent an overdue recovery from immediately expiring. The retry cap is snapshotted on creation; current policy controls new timing windows. Supervisors and the coordinator receive in-app alerts when a human decision is needed. Locally, `npm run recovery:watch` performs automatic 15-second checks while running; it uses the demo clock and cannot connect to a cloud project.
+Backups are checked in the recovery transaction, sorted by immutable UID, and earlier proposed owners are tracked in `attemptedOwnerIds`; recovery does not bounce between the same officers. Active officers marked unavailable are skipped. A new response window and a delivery deadline after that window prevent an overdue recovery from immediately expiring. The retry cap is snapshotted on creation; current policy controls new timing windows. Supervisors and the coordinator receive in-app alerts when a human decision is needed. Locally, `npm run emulators` starts the watcher for automatic 15-second checks; it uses the demo clock and cannot connect to a cloud project.
 
 ## Clock and idempotency
 
@@ -90,3 +92,5 @@ Case creation requires a coordinator-scoped `Idempotency-Key`; the key's hash, r
 ## Data and privacy caveat
 
 This prototype uses synthetic information only. It demonstrates minimization but is not a substitute for a university privacy, safeguarding, and records-retention program.
+
+Student intake and replies live in server-only `supportIntake` records. Only the student and the assigned coordinator have access after assignment. Coordinators may pick up an unassigned request. Audit events and notifications contain references and action names. The request is converted and linked in the same transaction as the new case and first commitment. Original descriptions and replies are not copied to case or department records.

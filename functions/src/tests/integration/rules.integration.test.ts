@@ -31,6 +31,8 @@ beforeEach(async () => {
     await setDoc(doc(db, "users/student"), { displayName: "Student", role: "student", active: true });
     await setDoc(doc(db, "users/officer"), { displayName: "Officer", role: "officer", active: true, departmentId: "counselling" });
     await setDoc(doc(db, "cases/private-case"), { summary: "Highly sensitive detail", studentId: "student" });
+    await setDoc(doc(db, "supportIntake/private-request"), { description: "Synthetic private request", studentId: "student" });
+    await setDoc(doc(db, "intakeAudits/private-audit"), { intakeId: "private-request", action: "intake_submitted" });
     await setDoc(doc(db, "publicCases/private-case"), { studentId: "student", stage: "support_in_progress" });
   });
 });
@@ -48,6 +50,9 @@ test("rules block direct operational-record access and writes", async () => {
   const studentDb = environment.authenticatedContext("student").firestore();
   await assertFails(getDoc(doc(studentDb, "cases/private-case")));
   await assertFails(setDoc(doc(studentDb, "commitments/injected"), { state: "accepted" }));
+  await assertFails(getDoc(doc(studentDb, "supportIntake/private-request")));
+  await assertFails(getDoc(doc(studentDb, "intakeAudits/private-audit")));
+  await assertFails(setDoc(doc(studentDb, "supportIntake/private-request"), { status: "case_opened" }));
 });
 
 test("student-safe projection is available only to the case student", async () => {

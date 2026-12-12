@@ -132,3 +132,50 @@ export async function listSystemAudits(db: Firestore, actor: Actor, limit?: unkn
     };
   });
 }
+
+/** Small dashboard projection. Full case records remain available through the case endpoint. */
+export async function caseWorkspace(db: Firestore, actor: Actor) {
+  const profile = await getProfile(db, actor);
+  requireRole(profile, "coordinator", "supervisor");
+  const scope = (name: string) => profile.role === "coordinator"
+    ? db.collection(name).where("coordinatorId", "==", actor.uid) : db.collection(name);
+  const [cases, commitments] = await Promise.all([
+    scope("cases").select("studentId", "coordinatorId", "title", "status").get(),
+    scope("commitments").select("caseId", "studentLabel", "state", "currentOwnerId", "proposedOwnerId", "targetDepartmentId", "responseDueAt", "deliveryDueAt", "verificationDueAt", "negotiationReviewDueAt", "recoveryAttempts", "maxRecoveryAttempts", "attemptedOwnerIds", "lastRecoveryReason", "authorisedDecisionNote").get(),
+  ]);
+  const byCase = new Map<string, Array<Record<string, unknown>>>();
+  const allowed = new Set(cases.docs.map((doc) => doc.id));
+  const staffIds = new Set<string>();
+  const addStaff = (candidate: unknown) => {
+    if (typeof candidate === "string" && candidate.length > 0 && !candidate.includes("/")) staffIds.add(candidate);
+  };
+  cases.docs.forEach((doc) => addStaff(doc.data().coordinatorId));
+  for (const doc of commitments.docs) {
+    const record = doc.data();
+    if (!allowed.has(record.caseId)) continue;
+    const { studentLabel, state, currentOwnerId, proposedOwnerId, targetDepartmentId, responseDueAt, deliveryDueAt, verificationDueAt, negotiationReviewDueAt, recoveryAttempts, maxRecoveryAttempts, attemptedOwnerIds, lastRecoveryReason, authorisedDecisionNote } = record;
+    addStaff(currentOwnerId);
+    addStaff(proposedOwnerId);
+    if (Array.isArray(attemptedOwnerIds)) attemptedOwnerIds.forEach(addStaff);
+    const items = byCase.get(record.caseId) ?? [];
+    items.push({ id: doc.id, studentLabel, state, currentOwnerId, proposedOwnerId, targetDepartmentId, responseDueAt, deliveryDueAt, verificationDueAt, negotiationReviewDueAt, recoveryAttempts, maxRecoveryAttempts, attemptedOwnerIds, lastRecoveryReason, authorisedDecisionNote });
+    byCase.set(record.caseId, items);
+  }
+  const ids = [...new Set([...cases.docs.map((doc) => doc.data().studentId as string), ...staffIds])];
+  const names = new Map<string, string>();
+  const staff = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const profiles = await db.getAll(...ids.slice(i, i + 100).map((id) => db.collection("users").doc(id)), {
+      fieldMask: ["role", "displayName"],
+    });
+    for (const student of profiles) {
+      const profile = student.data();
+      if (profile?.role === "student" && typeof profile.displayName === "string") names.set(student.id, profile.displayName);
+      if (staffIds.has(student.id) && (profile?.role === "coordinator" || profile?.role === "officer") && typeof profile.displayName === "string") staff.set(student.id, profile.displayName);
+    }
+  }
+  return { items: cases.docs.map((doc) => {
+    const { studentId, coordinatorId, title, status } = doc.data();
+    return { case: { id: doc.id, studentId, coordinatorId, title, status, studentName: names.get(studentId) }, commitments: byCase.get(doc.id) ?? [] };
+  }), staff: Object.fromEntries(staff) };
+}

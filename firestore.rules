@@ -10,6 +10,8 @@ service cloud.firestore {
     }
 
     // Private operational records are only accessed through Cloud Functions.
+    match /supportIntake/{id} { allow read, write: if false; }
+    match /intakeAudits/{id} { allow read, write: if false; }
     match /cases/{caseId} { allow read, write: if false; }
     match /commitments/{commitmentId} { allow read, write: if false; }
     match /audits/{auditId} { allow read, write: if false; }

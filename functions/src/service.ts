@@ -8,6 +8,7 @@ import {
 } from "firebase-admin/firestore";
 import { createHash } from "node:crypto";
 import { getProfile, requireDepartment, requireRole } from "./auth.js";
+import { intakeEvent, readIntake } from "./intake.js";
 import { writeAudit } from "./audit.js";
 import { now } from "./clock.js";
 import { DomainError, invariant, requireString } from "./errors.js";
@@ -43,7 +44,14 @@ function caseProgress(states: CommitmentState[]): { status: CaseRecord["status"]
 export class CareRelayService {
   constructor(private readonly db: Firestore) {}
 
-  async createCase(actor: Actor, input: CreateCaseInput, idempotencyKey?: string): Promise<{ caseId: string; commitmentIds: string[] }> {
+  async convertIntake(actor: Actor, id: string, input: Omit<CreateCaseInput, "studentId">, key: string) {
+    requireRole(await getProfile(this.db, actor), "coordinator");
+    const record = readIntake(await this.db.collection("supportIntake").doc(id).get());
+    if (record.coordinatorId !== actor.uid) throw new DomainError("not-found", "Support request not found.");
+    return this.createCase(actor, { ...input, studentId: record.studentId }, key, id);
+  }
+
+  async createCase(actor: Actor, input: CreateCaseInput, idempotencyKey?: string, intakeId?: string): Promise<{ caseId: string; commitmentIds: string[] }> {
     const profile = await getProfile(this.db, actor);
     requireRole(profile, "coordinator");
     const title = requireString(input.title, "title");
@@ -64,7 +72,7 @@ export class CareRelayService {
     if (normalised.commitments.some((item) => item.supportInstructions.length > 1000)) throw new DomainError("invalid-argument", "supportInstructions must not exceed 1000 characters.");
     if (normalised.commitments.some((item) => item.studentLabel.length > 120)) throw new DomainError("invalid-argument", "studentLabel must not exceed 120 characters.");
     if (idempotencyKey !== undefined && !/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) throw new DomainError("invalid-argument", "Idempotency-Key must be 1–128 visible ASCII characters.");
-    const requestHash = createHash("sha256").update(JSON.stringify(normalised)).digest("hex");
+    const requestHash = createHash("sha256").update(JSON.stringify(intakeId ? { intakeId, ...normalised } : normalised)).digest("hex");
     const requestRef = idempotencyKey === undefined ? undefined : this.db.collection("idempotency").doc(createHash("sha256").update(actor.uid).update("\0").update(idempotencyKey).digest("hex"));
     const replay = (data: FirebaseFirestore.DocumentData): { caseId: string; commitmentIds: string[] } => {
       if (data.requestHash !== requestHash) throw new DomainError("conflict", "Idempotency-Key was already used with a different request.");
@@ -97,6 +105,13 @@ export class CareRelayService {
       if (requestRef) {
         const previous = await tx.get(requestRef);
         if (previous.exists) return replay(previous.data()!);
+      }
+      const intakeRef = intakeId ? this.db.collection("supportIntake").doc(intakeId) : undefined;
+      if (intakeRef) {
+        const intake = readIntake(await tx.get(intakeRef));
+        if (intake.coordinatorId !== actor.uid || intake.studentId !== normalised.studentId) throw new DomainError("not-found", "Support request not found.");
+        if (intake.caseId) throw new DomainError("conflict", "This request has already been converted to a case.");
+        if (intake.status !== "in_review") throw new DomainError("failed-precondition", "Start reviewing this request before opening a case.");
       }
       // Recheck eligibility inside the transaction so concurrent deactivation
       // or an availability change cannot create an invalid assignment.
@@ -158,6 +173,90 @@ export class CareRelayService {
       writeAudit(this.db, tx, { action: "case_created", actorId: actor.uid, caseId: caseRef.id });
       const result = { caseId: caseRef.id, commitmentIds: commitmentRefs.map((ref) => ref.id) };
       if (requestRef) tx.create(requestRef, { requestHash, ...result, createdAt: timestamp });
+      if (intakeId && intakeRef) {
+        tx.update(intakeRef, { caseId: caseRef.id, status: "case_opened", updatedAt: timestamp });
+        intakeEvent(this.db, tx, intakeId, actor, "intake_case_opened", normalised.studentId);
+      }
+      return result;
+    });
+  }
+
+  async addCommitment(
+    actor: Actor,
+    caseId: string,
+    input: CreateCaseInput["commitments"][number],
+    idempotencyKey: string,
+  ): Promise<{ caseId: string; commitmentIds: string[] }> {
+    const profile = await getProfile(this.db, actor);
+    requireRole(profile, "coordinator");
+    const normalised = {
+      proposedOwnerId: requireString(input.proposedOwnerId, "proposedOwnerId"),
+      targetDepartmentId: requireString(input.targetDepartmentId, "targetDepartmentId"),
+      supportInstructions: requireString(input.supportInstructions, "supportInstructions"),
+      studentLabel: input.studentLabel === undefined ? "Support request" : requireString(input.studentLabel, "studentLabel"),
+      responseDueAt: requireString(input.responseDueAt, "responseDueAt"),
+      deliveryDueAt: requireString(input.deliveryDueAt, "deliveryDueAt"),
+    };
+    if (normalised.supportInstructions.length > 1000) throw new DomainError("invalid-argument", "supportInstructions must not exceed 1000 characters.");
+    if (normalised.studentLabel.length > 120) throw new DomainError("invalid-argument", "studentLabel must not exceed 120 characters.");
+    if (!/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) throw new DomainError("invalid-argument", "Idempotency-Key must be 1–128 visible ASCII characters.");
+    const responseDueAt = this.toTimestamp(normalised.responseDueAt, "responseDueAt");
+    const deliveryDueAt = this.toTimestamp(normalised.deliveryDueAt, "deliveryDueAt");
+    invariant(responseDueAt.toMillis() < deliveryDueAt.toMillis(), "responseDueAt must precede deliveryDueAt.");
+    const requestHash = createHash("sha256").update(JSON.stringify({ caseId, ...normalised })).digest("hex");
+    const requestRef = this.db.collection("idempotency").doc(createHash("sha256").update(actor.uid).update("\0").update(idempotencyKey).digest("hex"));
+    const caseRef = this.caseRef(caseId);
+    const commitmentRef = this.db.collection("commitments").doc();
+    const replay = (data: FirebaseFirestore.DocumentData): { caseId: string; commitmentIds: string[] } => {
+      if (data.requestHash !== requestHash) throw new DomainError("conflict", "Idempotency-Key was already used with a different request.");
+      return { caseId: data.caseId as string, commitmentIds: data.commitmentIds as string[] };
+    };
+
+    return this.db.runTransaction(async (tx) => {
+      const previous = await tx.get(requestRef);
+      if (previous.exists) return replay(previous.data()!);
+      const [caseSnapshot, officerSnapshot, policy] = await tx.getAll(
+        caseRef,
+        this.db.collection("users").doc(normalised.proposedOwnerId),
+        this.db.doc("system/policy"),
+      );
+      const caseRecord = this.requiredCase(caseSnapshot);
+      if (caseRecord.coordinatorId !== actor.uid) throw new DomainError("permission-denied", "Only the named coordinator may add support to this case.");
+      const existingCommitments = await tx.get(this.db.collection("commitments").where("caseId", "==", caseId));
+      invariant(existingCommitments.size < 50, "A case may have at most 50 commitments.");
+      const officer = officerSnapshot.data();
+      if (!officerSnapshot.exists || officer?.active !== true || officer.role !== "officer" || officer.departmentId !== normalised.targetDepartmentId || officer.available === false) {
+        throw new DomainError("failed-precondition", "The proposed officer is no longer available in the selected department.");
+      }
+      const timestamp = FieldValue.serverTimestamp();
+      const policyData = policy.data();
+      const maxRecoveryAttempts = policy.exists ? policyData?.maxRecoveryAttempts : 2;
+      if (typeof maxRecoveryAttempts !== "number" || !Number.isInteger(maxRecoveryAttempts) || maxRecoveryAttempts < 0 || maxRecoveryAttempts > 5) {
+        throw new DomainError("failed-precondition", "The recovery policy is invalid.");
+      }
+      tx.create(commitmentRef, {
+        caseId,
+        coordinatorId: actor.uid,
+        currentOwnerId: actor.uid,
+        proposedOwnerId: normalised.proposedOwnerId,
+        targetDepartmentId: normalised.targetDepartmentId,
+        supportInstructions: normalised.supportInstructions,
+        studentLabel: normalised.studentLabel,
+        state: "pending_response",
+        responseDueAt,
+        deliveryDueAt,
+        recoveryAttempts: 0,
+        maxRecoveryAttempts,
+        attemptedOwnerIds: [normalised.proposedOwnerId],
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+      tx.update(caseRef, { status: "open", updatedAt: timestamp });
+      tx.set(this.db.collection("publicCases").doc(caseId), { studentId: caseRecord.studentId, stage: "support_in_progress", updatedAt: timestamp }, { merge: true });
+      writeNotification(this.db, tx, normalised.proposedOwnerId, "commitment_proposed", caseId, commitmentRef.id);
+      writeAudit(this.db, tx, { action: "commitment_created", actorId: actor.uid, caseId, commitmentId: commitmentRef.id, details: { targetDepartmentId: normalised.targetDepartmentId } });
+      const result = { caseId, commitmentIds: [commitmentRef.id] };
+      tx.create(requestRef, { requestHash, ...result, createdAt: timestamp });
       return result;
     });
   }
@@ -296,7 +395,7 @@ export class CareRelayService {
     });
   }
 
-  async verifySupport(actor: Actor, commitmentId: string, outcome: "verified" | "partial"): Promise<void> {
+  async verifySupport(actor: Actor, commitmentId: string, outcome: "verified" | "partial" | "not_received"): Promise<void> {
     const profile = await getProfile(this.db, actor);
     requireRole(profile, "student");
     const ref = this.commitmentRef(commitmentId);
@@ -306,11 +405,11 @@ export class CareRelayService {
       if (caseRecord.studentId !== actor.uid) throw new DomainError("permission-denied", "Only the case student can verify support.");
       invariant(commitment.state === "awaiting_verification", "This commitment is not awaiting verification.");
       const allCommitments = await tx.get(this.db.collection("commitments").where("caseId", "==", commitment.caseId));
-      if (outcome === "partial") {
-        tx.update(ref, { state: "partial", updatedAt: FieldValue.serverTimestamp() });
+      if (outcome === "partial" || outcome === "not_received") {
+        tx.update(ref, { state: "partial", studentResponse: outcome, updatedAt: FieldValue.serverTimestamp() });
         this.writeCaseProgress(tx, commitment.caseId, allCommitments.docs, commitmentId, "partial");
-        writeAudit(this.db, tx, { action: "support_partial", actorId: actor.uid, caseId: commitment.caseId, commitmentId });
-        writeNotification(this.db, tx, commitment.coordinatorId, "support_marked_partial", commitment.caseId, commitmentId);
+        writeAudit(this.db, tx, { action: outcome === "not_received" ? "support_not_received" : "support_partial", actorId: actor.uid, caseId: commitment.caseId, commitmentId, details: { outcome } });
+        writeNotification(this.db, tx, commitment.coordinatorId, outcome === "not_received" ? "support_not_received" : "support_marked_partial", commitment.caseId, commitmentId);
         return;
       }
       tx.update(ref, { state: "verified", verifiedAt: FieldValue.serverTimestamp(), updatedAt: FieldValue.serverTimestamp() });
@@ -366,6 +465,7 @@ export class CareRelayService {
         deliveredAt: FieldValue.delete(),
         verifiedAt: FieldValue.delete(),
         verificationDueAt: FieldValue.delete(),
+        studentResponse: FieldValue.delete(),
         responseDueAt: Timestamp.fromMillis(current.toMillis() + responseWindowMs),
         deliveryDueAt: Timestamp.fromMillis(Math.max(commitment.deliveryDueAt.toMillis(), current.toMillis() + 2 * responseWindowMs)),
         updatedAt: FieldValue.serverTimestamp(),
@@ -459,9 +559,13 @@ export class CareRelayService {
       return { case: caseRecord, commitments };
     }
     if (profile.role === "student" && caseRecord.studentId === actor.uid) {
+      const coordinator = (await this.db.collection("users").doc(caseRecord.coordinatorId).get()).data();
       return {
-        case: { id: caseRecord.id, status: caseRecord.status },
-        commitments: commitments.map(({ id, state, studentLabel }) => ({ id, state, studentLabel: studentLabel || "Support request" })),
+        case: { id: caseRecord.id, status: caseRecord.status, ...(coordinator?.active && coordinator.role === "coordinator" && typeof coordinator.displayName === "string" ? { coordinatorName: coordinator.displayName } : {}) },
+        commitments: commitments.map(({ id, state, studentLabel, responseDueAt, deliveryDueAt, verificationDueAt }) => {
+          const nextUpdateAt = state === "accepted" ? deliveryDueAt : state === "awaiting_verification" ? verificationDueAt : ["pending_response", "reopened"].includes(state) ? responseDueAt : undefined;
+          return { id, state, studentLabel: studentLabel || "Support request", ...(nextUpdateAt ? { nextUpdateAt } : {}) };
+        }),
       };
     }
     if (profile.role === "officer" && profile.departmentId) {
@@ -474,6 +578,7 @@ export class CareRelayService {
           case: { id: caseRecord.id, studentId: caseRecord.studentId, status: caseRecord.status },
           commitments: assigned.map((commitment) => ({
             id: commitment.id,
+            ...(commitment.recoveryAttempts || commitment.authorisedDecisionNote ? { handover: true } : {}),
             caseId: commitment.caseId,
             coordinatorId: commitment.coordinatorId,
             currentOwnerId: commitment.currentOwnerId,

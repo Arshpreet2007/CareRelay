@@ -87,6 +87,30 @@ test("case creation rejects oversized requests before writing any records", asyn
   assert.equal((await db.collection("cases").get()).size, 0);
 });
 
+test("coordinator adds a case commitment with retry-safe ownership and audit", async () => {
+  const { caseId } = await service.createCase(actors.coordinator, input());
+  const extra = {
+    proposedOwnerId: "officer-2",
+    targetDepartmentId: "counselling",
+    supportInstructions: "Arrange a synthetic follow-up.",
+    studentLabel: "Follow-up appointment",
+    responseDueAt: "2026-01-17T09:00:00.000Z",
+    deliveryDueAt: "2026-01-21T09:00:00.000Z",
+  };
+  const [first, retry] = await Promise.all([
+    service.addCommitment(actors.coordinator, caseId, extra, "add-followup"),
+    service.addCommitment(actors.coordinator, caseId, extra, "add-followup"),
+  ]);
+  assert.deepEqual(first, retry);
+  assert.equal((await db.collection("commitments").where("caseId", "==", caseId).get()).size, 2);
+  const added = (await db.collection("commitments").doc(first.commitmentIds[0]).get()).data()!;
+  assert.equal(added.currentOwnerId, actors.coordinator.uid);
+  assert.equal(added.proposedOwnerId, "officer-2");
+  assert.equal((await db.collection("cases").doc(caseId).get()).data()!.status, "open");
+  await assert.rejects(() => service.addCommitment(actors.supervisor, caseId, extra, "unauthorised-add"), /Requires one of: coordinator/);
+  await assert.rejects(() => service.addCommitment(actors.coordinator, caseId, { ...extra, studentLabel: "Changed" }, "add-followup"), /different request/);
+});
+
 test("acceptance atomically transfers ownership and rejects stale competing action", async () => {
   const { commitmentIds } = await service.createCase(actors.coordinator, input());
   const [commitmentId] = commitmentIds;
@@ -284,9 +308,9 @@ test("case views restrict students and assigned officers to explicitly permitted
   assert.doesNotMatch(JSON.stringify(academicView), /PRIVATE_|counselling|officer-1/);
 
   const studentView = await service.getCase(actors.student, caseId);
-  assert.deepEqual(Object.keys(studentView.case).sort(), ["id", "status"]);
+  assert.deepEqual(Object.keys(studentView.case).sort(), ["coordinatorName", "id", "status"]);
   assert.deepEqual(new Set(studentView.commitments.map((item) => item.id)), new Set([counsellingId, academicId]));
-  for (const commitment of studentView.commitments) assert.deepEqual(Object.keys(commitment).sort(), ["id", "state", "studentLabel"]);
+  for (const commitment of studentView.commitments) assert.deepEqual(Object.keys(commitment).sort(), ["id", "nextUpdateAt", "state", "studentLabel"]);
   assert.doesNotMatch(JSON.stringify(studentView), /Synthetic private summary|Synthetic support case|PRIVATE_|counselling|academic|officer-/);
 
   await assert.rejects(() => service.getCase(actors.officerTwo, caseId), /not allowed/);

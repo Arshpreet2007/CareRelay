@@ -27,7 +27,9 @@ $headers = @{ Authorization = "Bearer $token" }
 | Method and path | Who | Body | Result |
 |---|---|---|---|
 | `GET /health` | anyone | — | service health |
+| `GET /v1/me` | active user | — | safe role/profile details and server-controlled demo time for deadline display |
 | `POST /v1/cases` | coordinator | case + commitments, `Idempotency-Key` header | `{ caseId, commitmentIds }` |
+| `POST /v1/cases/:caseId/commitments` | named coordinator | one commitment, `Idempotency-Key` header | `{ caseId, commitmentIds }` |
 | `GET /v1/cases` | active user | `limit`, `cursor` (optional query parameters) | role-scoped case list or assigned-officer work list |
 | `GET /v1/cases/:caseId` | named coordinator, assigned officer, case student, or supervisor | — | role-specific case and commitment views (see below) |
 | `GET /v1/cases/:caseId/audits` | named coordinator or supervisor | `limit`, `cursor` (optional query parameters) | case audit events, newest first |
@@ -67,7 +69,7 @@ Firestore rules prevent direct access to private case and commitment documents. 
 
 ### Safe case-creation retries
 
-The `Idempotency-Key` header is required on every `POST /v1/cases`: use a fresh random key for each new case, and reuse the **same** key with the **same** request when retrying after a timeout. Successful retries return the original case and commitment IDs without duplicate notifications or audit records. Reusing a key with a different request returns `409 conflict`. Keys are scoped to the authenticated coordinator and must be 1–128 visible ASCII characters. A case accepts 1–50 commitments. Other workflow transitions use state checks and transactions; a stale repeat returns `412` rather than reapplying the action.
+The `Idempotency-Key` header is required on every `POST /v1/cases` and `POST /v1/cases/:caseId/commitments`: use a fresh random key for each new submission, and reuse the **same** key with the **same** request when retrying after a timeout. Successful retries return the original IDs without duplicate notifications or audit records. Reusing a key with a different request returns `409 conflict`. Keys are scoped to the authenticated coordinator and must be 1–128 visible ASCII characters. A case accepts 1–50 commitments. Other workflow transitions use state checks and transactions; a stale repeat returns `412` rather than reapplying the action.
 
 ```powershell
 $body = @{
@@ -108,7 +110,7 @@ An `HTTP 204` response means success. A `412` means the state changed before the
 
 An authorised reassignment is a proposal: the current owner remains responsible until the new officer accepts. The `close_unconfirmed` decision is rejected in the human-decision state because delivery has not been verified. The coordinator's separate `close-unconfirmed` endpoint is available only after delivery and the verification grace period.
 
-Officers can mark themselves unavailable; recovery skips them as backups without disabling their account. Supervisors can configure `responseWindowHours` (1–168), `verificationGraceDays` (1–90) and `maxRecoveryAttempts` (0–5). The retry cap is captured when the commitment is created; timing windows are read when a workflow action runs. Start `npm run recovery:watch` in a separate terminal for automatic 15-second local checks, or run recovery manually. The demo clock must be advanced to demonstrate future deadlines.
+Officers can mark themselves unavailable; recovery skips them as backups without disabling their account. Supervisors can configure `responseWindowHours` (1–168), `verificationGraceDays` (1–90) and `maxRecoveryAttempts` (0–5). The retry cap is captured when the commitment is created; timing windows are read when a workflow action runs. The local emulator command starts automatic 15-second checks. The manual recovery endpoint is also available. The demo clock must be advanced to demonstrate future deadlines.
 
 Sign in as `noor.supervisor@demo.local`:
 
@@ -131,3 +133,18 @@ Invoke-WebRequest -Method Post -Uri "$base/v1/authorised-decisions" -Headers $he
 ```
 
 Use `400 invalid-argument`, `401 unauthenticated`, `403 permission-denied`, `404 not-found`, `409 conflict`, `412 failed-precondition`, and `500 internal` as status/error categories. A missing, malformed, invalid, or expired Firebase ID token returns `401`; obtain a fresh token by signing in again (or by using the Firebase client SDK's token refresh). A signed-in user without permission receives `403`. Do not make authorization decisions from UI-visible role labels; the server is authoritative.
+
+### Frontend workflow additions
+
+- Student case views may include the named coordinator’s display name and the next expected update or confirmation deadline. Private case notes, staff ownership records and delivery proof stay out of this view.
+- The verification endpoint accepts `verified`, `partial` or `not_received`. Both incomplete outcomes leave the commitment open for coordinator follow-up and record distinct audit and notification events.
+- `GET /v1/notifications/unread` returns the signed-in recipient’s unread count. `GET /v1/demo/recovery-status` is limited to coordinator and supervisor use in the Functions emulator.
+
+## Private student intake
+
+- `POST /v1/intake` accepts `{ title, description, relatedCaseId? }`, requires an Idempotency-Key, and returns `{ id, status }`. An existing case must belong to the student.
+- `GET /v1/intake?cursor=...` lists request summaries in the signed-in user’s scope. `GET /v1/intake/:id` reads the private description, status, named contact, case link and replies.
+- Coordinators may filter the scoped list with `queue=new`, `queue=reply`, `queue=in_progress`, or `queue=handled`. Waiting queues include when attention became due and the assigned coordinator’s display name when available. `GET /v1/intake/conversation/:caseId` lets the owning student find the active private thread for that case without returning message contents.
+- `POST /v1/intake/:id/review` starts coordinator review. `POST /v1/intake/:id/messages` accepts `{ text }` with an Idempotency-Key. `POST /v1/intake/:id/resolve` marks a reviewed request answered after a staff reply.
+- `POST /v1/intake/:id/convert` requires an Idempotency-Key and the normal case title, summary and commitments. The server binds the student from the request. The original request and private replies stay in intake.
+- `GET /v1/case-workspace` returns a minimal summary of all cases and relevant commitment states in the coordinator or supervisor’s scope. The prototype searches and filters that projection in the browser.

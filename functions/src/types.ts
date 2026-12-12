@@ -55,6 +55,8 @@ export interface CommitmentRecord {
   negotiationNote?: string;
   negotiationDecision?: "approve" | "reject";
   negotiationDecisionNote?: string;
+  authorisedDecisionNote?: string;
+  studentResponse?: "partial" | "not_received";
   deliveryProof?: string;
   deliveredAt?: Timestamp;
   verifiedAt?: Timestamp;
@@ -65,6 +67,7 @@ export interface CommitmentRecord {
 // Public API responses are allowlists. Never serialize raw Firestore data to
 // an officer or student: new private fields must not become visible by default.
 export interface OfficerCommitmentView {
+  handover?: boolean;
   id: string;
   caseId: string;
   coordinatorId: string;
@@ -84,7 +87,7 @@ export interface OfficerCommitmentView {
 export type CaseView =
   | { case: CaseRecord; commitments: CommitmentRecord[] }
   | { case: Pick<CaseRecord, "id" | "studentId" | "status">; commitments: OfficerCommitmentView[] }
-  | { case: Pick<CaseRecord, "id" | "status">; commitments: Array<Pick<CommitmentRecord, "id" | "state"> & { studentLabel: string }> };
+  | { case: Pick<CaseRecord, "id" | "status"> & { coordinatorName?: string }; commitments: Array<Pick<CommitmentRecord, "id" | "state"> & { studentLabel: string; nextUpdateAt?: Timestamp }> };
 
 export interface AuditRecord {
   action: string;

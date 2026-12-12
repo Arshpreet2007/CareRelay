@@ -7,7 +7,7 @@ import type { Actor, UserProfile } from "./types.js";
 export async function listDirectory(db: Firestore, actor: Actor, role: unknown, departmentId?: unknown, limit?: unknown, cursor?: unknown): Promise<Record<string, unknown>> {
   const requester = await getProfile(db, actor);
   requireRole(requester, "coordinator", "supervisor");
-  if (role !== "student" && role !== "officer") throw new DomainError("invalid-argument", "role must be student or officer.");
+  if (role !== "student" && role !== "officer" && role !== "coordinator") throw new DomainError("invalid-argument", "role must be student, officer or coordinator.");
   const size = limit === undefined ? 20 : typeof limit === "string" && /^\d+$/.test(limit) ? Number(limit) : limit;
   if (typeof size !== "number" || !Number.isInteger(size) || size < 1 || size > 50) throw new DomainError("invalid-argument", "limit must be an integer between 1 and 50.");
   let query: Query = db.collection("users").where("role", "==", role).where("active", "==", true);

@@ -14,11 +14,12 @@ const officer = { uid: "student-test-officer" };
 const academic = { uid: "student-test-academic" };
 const student = { uid: "student-test-student" };
 const baseTime = new Date("2026-01-15T09:00:00.000Z");
+const nextUpdateAt = Timestamp.fromDate(new Date("2026-01-16T09:00:00.000Z"));
 
 before(async () => {
   const batch = db.batch();
   for (const [id, data] of [
-    [coordinator.uid, { role: "coordinator", active: true }],
+    [coordinator.uid, { role: "coordinator", active: true, displayName: "Demo Coordinator" }],
     [otherCoordinator.uid, { role: "coordinator", active: true }],
     [officer.uid, { role: "officer", departmentId: "counselling", active: true }],
     [academic.uid, { role: "officer", departmentId: "academic", active: true }],
@@ -57,8 +58,10 @@ test("student views distinguish support without disclosing private case or depar
   const { caseId, commitmentIds: [counsellingId, academicId] } = await makeCase(true);
   const view = await service.getCase(student, caseId);
   assert.equal(view.commitments.length, 2);
-  assert.deepEqual(view.commitments.find((item) => item.id === counsellingId), { id: counsellingId, state: "pending_response", studentLabel: "Counselling appointment" });
-  assert.deepEqual(view.commitments.find((item) => item.id === academicId), { id: academicId, state: "pending_response", studentLabel: "Academic adjustments" });
+  assert.ok("coordinatorName" in view.case);
+  assert.equal(view.case.coordinatorName, "Demo Coordinator");
+  assert.deepEqual(view.commitments.find((item) => item.id === counsellingId), { id: counsellingId, state: "pending_response", studentLabel: "Counselling appointment", nextUpdateAt });
+  assert.deepEqual(view.commitments.find((item) => item.id === academicId), { id: academicId, state: "pending_response", studentLabel: "Academic adjustments", nextUpdateAt });
   assert.doesNotMatch(JSON.stringify(view), /PRIVATE|supportInstructions|targetDepartmentId|currentOwnerId/);
   const officerView = await service.getCase(officer, caseId);
   assert.doesNotMatch(JSON.stringify(officerView), /Academic adjustments|PRIVATE academic instruction/);
@@ -68,12 +71,12 @@ test("legacy unlabeled records use a neutral fallback until the named coordinato
   const { caseId, commitmentIds: [id] } = await makeCase();
   await db.collection("commitments").doc(id).update({ studentLabel: FieldValue.delete() });
   let view = await service.getCase(student, caseId);
-  assert.deepEqual(view.commitments, [{ id, state: "pending_response", studentLabel: "Support request" }]);
+  assert.deepEqual(view.commitments, [{ id, state: "pending_response", studentLabel: "Support request", nextUpdateAt }]);
   await assert.rejects(() => service.setStudentLabel(otherCoordinator, id, "Mislabelled"), /named coordinator/);
   await assert.rejects(() => service.setStudentLabel(student, id, "Mislabelled"), /Requires one of/);
   await service.setStudentLabel(coordinator, id, "Counselling appointment");
   view = await service.getCase(student, caseId);
-  assert.deepEqual(view.commitments, [{ id, state: "pending_response", studentLabel: "Counselling appointment" }]);
+  assert.deepEqual(view.commitments, [{ id, state: "pending_response", studentLabel: "Counselling appointment", nextUpdateAt }]);
   await service.setStudentLabel(coordinator, id, "Counselling appointment");
   const audit = await db.collection("audits").where("commitmentId", "==", id).get();
   assert.equal(audit.docs.filter((snapshot) => snapshot.data().action === "student_label_updated").length, 1);
@@ -115,4 +118,16 @@ test("closed-unconfirmed support can be reopened with its prior status retained 
   const event = audit.docs.map((snapshot) => snapshot.data()).find((data) => data.action === "commitment_reopened");
   assert.equal(event?.details.previousState, "closed_unconfirmed");
   assert.equal(event?.details.deliveryProof, "PRIVATE delivery evidence");
+});
+
+test("still needs help records a distinct outcome and preserves coordinator follow-up", async () => {
+  const { commitmentIds: [id] } = await makeCase();
+  await service.acceptCommitment(officer, id);
+  await service.deliverSupport(officer, id, "Synthetic evidence");
+  await service.verifySupport(student, id, "not_received");
+  const record = (await db.collection("commitments").doc(id).get()).data()!;
+  assert.equal(record.state, "partial");
+  assert.equal(record.studentResponse, "not_received");
+  const audit = await db.collection("audits").where("commitmentId", "==", id).get();
+  assert.ok(audit.docs.some((event) => event.data().action === "support_not_received"));
 });

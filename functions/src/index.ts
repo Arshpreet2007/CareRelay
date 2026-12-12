@@ -5,10 +5,11 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { onRequest } from "firebase-functions/v2/https";
 import { onSchedule } from "firebase-functions/v2/scheduler";
-import { setDemoClock } from "./clock.js";
+import { now, setDemoClock } from "./clock.js";
 import { DomainError, asObject, requireString } from "./errors.js";
 import { CareRelayService } from "./service.js";
-import { listCases, listCaseAudits, listSystemAudits } from "./discovery.js";
+import { findCaseConversation, getIntake, intakeId, listIntake, messageIntake, reviewIntake, resolveIntake, submitIntake } from "./intake.js";
+import { caseWorkspace, listCases, listCaseAudits, listSystemAudits } from "./discovery.js";
 import { listDirectory, setMyAvailability } from "./directory.js";
 import { markNotificationRead } from "./notificationActions.js";
 import { getPolicy, setPolicy } from "./policy.js";
@@ -62,16 +63,87 @@ function createCaseInput(value: unknown): CreateCaseInput {
   };
 }
 
+function createCommitmentInput(value: unknown): CreateCaseInput["commitments"][number] {
+  const body = asObject(value);
+  return {
+    proposedOwnerId: requireString(body.proposedOwnerId, "proposedOwnerId"),
+    targetDepartmentId: requireString(body.targetDepartmentId, "targetDepartmentId"),
+    supportInstructions: requireString(body.supportInstructions, "supportInstructions"),
+    studentLabel: requireString(body.studentLabel, "studentLabel"),
+    responseDueAt: requireString(body.responseDueAt, "responseDueAt"),
+    deliveryDueAt: requireString(body.deliveryDueAt, "deliveryDueAt"),
+  };
+}
+
 export const app = express();
 app.use(cors({ origin: true }));
 app.use(express.json({ limit: "128kb" }));
 
 app.get("/health", (_req, res) => res.json({ ok: true, service: "CareRelay API" }));
 
+app.get("/v1/me", asyncRoute(async (req, res) => {
+  const actor = await authenticated(req);
+  const profile = await getProfile(db, actor);
+  res.json({
+    id: profile.id,
+    role: profile.role,
+    displayName: profile.displayName,
+    serverTime: (await now(db)).toDate().toISOString(),
+    ...(profile.departmentId ? { departmentId: profile.departmentId } : {}),
+    ...(profile.role === "officer" ? { available: profile.available !== false } : {}),
+  });
+}));
+
+app.get("/v1/demo/recovery-status", asyncRoute(async (req, res) => {
+  if (process.env.FUNCTIONS_EMULATOR !== "true") { res.sendStatus(404); return; }
+  requireRole(await getProfile(db, await authenticated(req)), "coordinator", "supervisor");
+  const lastSuccessAt = (await db.doc("system/localRecoveryWatcher").get()).data()?.lastSuccessAt;
+  res.json({ active: typeof lastSuccessAt === "number" && Date.now() - lastSuccessAt < 45_000 });
+}));
+
+app.get("/v1/intake", asyncRoute(async (req, res) => {
+  res.json(await listIntake(db, await authenticated(req), req.query.cursor, req.query.queue));
+}));
+app.get("/v1/intake/conversation/:caseId", asyncRoute(async (req, res) => {
+  res.json(await findCaseConversation(db, await authenticated(req), intakeId(req.params.caseId)));
+}));
+app.post("/v1/intake", asyncRoute(async (req, res) => {
+  res.status(201).json(await submitIntake(db, await authenticated(req), asObject(req.body), req.header("Idempotency-Key")));
+}));
+app.get("/v1/intake/:id", asyncRoute(async (req, res) => {
+  res.json(await getIntake(db, await authenticated(req), intakeId(req.params.id)));
+}));
+app.post("/v1/intake/:id/review", asyncRoute(async (req, res) => {
+  res.json(await reviewIntake(db, await authenticated(req), intakeId(req.params.id)));
+}));
+app.post("/v1/intake/:id/resolve", asyncRoute(async (req, res) => {
+  res.json(await resolveIntake(db, await authenticated(req), intakeId(req.params.id)));
+}));
+app.post("/v1/intake/:id/messages", asyncRoute(async (req, res) => {
+  res.status(201).json(await messageIntake(db, await authenticated(req), intakeId(req.params.id), asObject(req.body).text, req.header("Idempotency-Key")));
+}));
+app.post("/v1/intake/:id/convert", asyncRoute(async (req, res) => {
+  const actor = await authenticated(req);
+  const body = asObject(req.body);
+  const input = createCaseInput({ ...body, studentId: "bound-by-intake" });
+  const key = requireString(req.header("Idempotency-Key"), "Idempotency-Key header");
+  res.status(201).json(await service.convertIntake(actor, intakeId(req.params.id), input, key));
+}));
+app.get("/v1/case-workspace", asyncRoute(async (req, res) => {
+  res.json(await caseWorkspace(db, await authenticated(req)));
+}));
+
 app.post("/v1/cases", asyncRoute(async (req, res) => {
   const actor = await authenticated(req);
   const idempotencyKey = requireString(req.header("Idempotency-Key"), "Idempotency-Key header");
   const result = await service.createCase(actor, createCaseInput(req.body), idempotencyKey);
+  res.status(201).json(result);
+}));
+
+app.post("/v1/cases/:caseId/commitments", asyncRoute(async (req, res) => {
+  const actor = await authenticated(req);
+  const idempotencyKey = requireString(req.header("Idempotency-Key"), "Idempotency-Key header");
+  const result = await service.addCommitment(actor, requireString(req.params.caseId, "caseId"), createCommitmentInput(req.body), idempotencyKey);
   res.status(201).json(result);
 }));
 
@@ -154,7 +226,7 @@ app.post("/v1/commitments/:commitmentId/deliver", asyncRoute(async (req, res) =>
 app.post("/v1/commitments/:commitmentId/verify", asyncRoute(async (req, res) => {
   const actor = await authenticated(req);
   const outcome = requireString(asObject(req.body).outcome, "outcome");
-  if (outcome !== "verified" && outcome !== "partial") throw new DomainError("invalid-argument", "outcome must be verified or partial.");
+  if (outcome !== "verified" && outcome !== "partial" && outcome !== "not_received") throw new DomainError("invalid-argument", "outcome must be verified, partial, or not_received.");
   await service.verifySupport(actor, requireString(req.params.commitmentId, "commitmentId"), outcome);
   res.status(204).send();
 }));
@@ -194,6 +266,13 @@ app.post("/v1/authorised-decisions", asyncRoute(async (req, res) => {
     note: requireString(body.note, "note"),
   });
   res.status(204).send();
+}));
+
+app.get("/v1/notifications/unread", asyncRoute(async (req, res) => {
+  const actor = await authenticated(req);
+  await getProfile(db, actor);
+  const unread = await db.collection("notifications").where("recipientId", "==", actor.uid).where("readAt", "==", null).count().get();
+  res.json({ count: unread.data().count });
 }));
 
 app.get("/v1/notifications", asyncRoute(async (req, res) => {

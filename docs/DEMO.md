@@ -1,6 +1,6 @@
 # Local backend demo
 
-This walkthrough uses synthetic accounts and leaves existing cases intact. Start the emulators with `npm run emulators`, and seed once with `npm run seed` in a second terminal. The seed refuses to overwrite a previous demo by default. To see automatic recovery, start `npm run recovery:watch` in a third terminal and keep it open.
+This walkthrough uses synthetic accounts and leaves existing cases intact. Start the emulators with `npm run emulators`, and seed once with `npm run seed` in a second terminal. The seed refuses to overwrite a previous demo by default. Automatic recovery starts with the emulators.
 
 The seed freezes the demo clock at `2026-01-15T09:00:00Z`. The example deadlines below are after that controlled time, even if the real date is later. The Functions emulator must be running for the API calls.
 
@@ -61,3 +61,7 @@ Create another case using a **new** idempotency key. Sign in as the proposed off
 Sign in as the backup and accept. Only then does ownership move. If no available backup remains or the cap has been reached, the coordinator and supervisors receive an in-app notice requiring a human decision. The full request contract, policy controls, notification endpoints and error meanings are in [API.md](API.md).
 
 The watcher runs only while its terminal stays open. Stopping or restarting the emulators discards in-memory demo data unless you explicitly export it with the Firebase CLI. This project uses only synthetic data and is not approved for real student records.
+
+## Student intake
+
+Sign in as Aarav and choose **Request support**. Submit a short synthetic concern and open the receipt. Sign in as Ada in another browser session, open **Student intake**, and select **Start review**. Send a private reply. Choose **Open a case**, supply the staff-only case context and a separate first commitment, then create the linked case. Return as Aarav and open the linked case from the receipt. A question about existing support can be sent using **Contact your coordinator** on a support card.
